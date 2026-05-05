@@ -19,6 +19,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.curator import DEFAULT_MODEL
+from app.curator.cost import estimate_cents_for_run
 from app.models.people import (
     PeopleResolveResult,
     PeopleSpec,
@@ -139,7 +141,12 @@ async def preview_people_query(
             "not_primary": result.dropped_not_primary,
             "no_target": result.dropped_no_target,
         },
-        estimated_cost_cents=_estimate_cost(len(result.candidates)),
+        # Preview is pre-form-submission — narrative isn't known here,
+        # so estimate without it. The run-create endpoint re-estimates
+        # with the actual narrative flag.
+        estimated_cost_cents=estimate_cents_for_run(
+            len(result.candidates), DEFAULT_MODEL, narrative=False
+        ),
     )
 
 
@@ -172,7 +179,9 @@ async def create_people_run(
             detail="No assets matched. Adjust scope or boolean and try again.",
         )
 
-    estimate = _estimate_cost(len(result.candidates))
+    estimate = estimate_cents_for_run(
+        len(result.candidates), DEFAULT_MODEL, narrative=body.narrative
+    )
     if estimate > body.cost_ceiling_cents:
         raise HTTPException(
             status_code=400,
@@ -194,18 +203,6 @@ async def create_people_run(
 
 
 # ---- Helpers ----
-
-
-def _estimate_cost(candidate_count: int) -> int:
-    """Rough pre-run cost estimate in cents. Calibrated for Sonnet 4.6
-    Jan 2026 pricing — see spec §7.4. Refine empirically once we have
-    real-run data."""
-    # 1 Stage 1 call (≈ 4¢) + ceil(N/60) Stage 2 calls (≈ 2¢ each, cache hit).
-    import math
-
-    stage1 = 4
-    stage2 = math.ceil(max(candidate_count, 1) / 60) * 2
-    return stage1 + stage2
 
 
 def _to_http(e: ImmichClientError) -> HTTPException:
