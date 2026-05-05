@@ -45,3 +45,110 @@ export const DEFAULT_SPEC: PeopleSpec = {
 	start_date: null,
 	end_date: null
 };
+
+// Mirrors backend/app/routers/runs.py SubEventOut.
+export interface SubEventOut {
+	id: number;
+	ordinal: number;
+	start_time: string; // ISO8601
+	end_time: string;
+	centroid_lat: number | null;
+	centroid_lon: number | null;
+	title: string | null;
+	summary: string | null;
+	asset_count: number;
+}
+
+// Mirrors backend/app/curator/types.py CuratorBrief.
+export interface CuratorBrief {
+	set_type: string;
+	subjects: string[];
+	narrative_arc: string;
+	dominant_style: string;
+	explicit_constraints: string[];
+	deemphasize: string[];
+	target_album_size: number;
+	watch_for: string[];
+}
+
+export type SuggestedAction = 'include' | 'runner_up' | 'exclude';
+export type UserOverride = 'include' | 'exclude' | null;
+
+// Mirrors backend/app/routers/runs.py JudgmentOut.
+export interface JudgmentOut {
+	asset_id: string;
+	sub_event_id: number | null;
+	composition: number | null;
+	aesthetic: number | null;
+	subject_quality: number | null;
+	album_inclusion_score: number | null;
+	is_keeper: boolean;
+	violates_constraint: string | null;
+	suggested_action: SuggestedAction;
+	reason: string | null;
+	user_override: UserOverride;
+}
+
+// Mirrors backend/app/routers/runs.py AlbumEntryOut.
+export interface AlbumEntryOut {
+	sub_event_id: number;
+	asset_id: string;
+	album_inclusion_score: number;
+	suggested_action: SuggestedAction;
+	cluster_rank: number | null;
+}
+
+// Mirrors backend/app/routers/runs.py ExcludedCountsOut.
+export interface ExcludedCountsOut {
+	by_action: number;
+	by_violation: number;
+	by_score: number;
+	by_dedup: number;
+	missing_timestamp: number;
+	failed_sub_event_count: number;
+}
+
+// Mirrors backend/app/routers/runs.py RunDetail.
+export interface RunDetail {
+	id: number;
+	created_at: string;
+	mode: string;
+	intent: string | null;
+	narrative: boolean;
+	model: string;
+	prompt_version: number;
+	status: string;
+	cost_cents: number;
+	cost_ceiling_cents: number;
+	error: string | null;
+	immich_album_id: string | null;
+	spec: Record<string, unknown>;
+	brief: CuratorBrief | null;
+	sub_events: SubEventOut[];
+	judgments: JudgmentOut[];
+	album: AlbumEntryOut[];
+	excluded_counts: ExcludedCountsOut;
+	failed_sub_event_ids: number[];
+}
+
+// Mirrors backend/app/routers/runs.py CommitResponse.
+export interface CommitResponse {
+	immich_album_id: string;
+	asset_ids: string[];
+	created: boolean;
+}
+
+// Progress event payloads from GET /runs/{id}/stream (SSE).
+// The `type` constants come from backend/app/services/progress.py.
+export type ProgressEventType =
+	| 'stage1_started'
+	| 'stage1_complete'
+	| 'stage2_progress'
+	| 'stage3_complete'
+	| 'done'
+	| 'failed';
+
+export interface ProgressEvent {
+	type: ProgressEventType;
+	payload: Record<string, unknown>;
+}

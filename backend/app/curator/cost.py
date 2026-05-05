@@ -144,3 +144,21 @@ def estimate_cents_for_run(
     # Round up so we don't under-estimate; users prefer an overestimate
     # they can absorb to a surprise that breaks the ceiling.
     return math.ceil(sonnet_cents * scale_num / scale_den)
+
+
+def stage2_estimate_cents(model: str) -> int:
+    """Per-call Stage 2 cost estimate. Used by the M3b mid-run halt
+    check (`cost_tracker.check_ceiling`). Reuses the SPEC §7.4 anchor
+    of 2¢ per cached Stage 2 call on Sonnet, scaled by the model's
+    input-price ratio so Haiku checks cheaper and Opus checks more
+    expensive.
+
+    Round up — same rationale as `estimate_cents_for_run`: a slightly
+    pessimistic budget check is preferable to one that lets a run
+    overshoot."""
+    target = prices_for_model(model)
+    return math.ceil(
+        _STAGE2_BASE_CENTS_SONNET
+        * target.input_per_mtok_micro_usd
+        / _SONNET_PRICES.input_per_mtok_micro_usd
+    )

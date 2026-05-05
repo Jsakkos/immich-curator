@@ -1,0 +1,30 @@
+# Build output that the multi-stage build regenerates from source.
+frontend/node_modules
+frontend/.svelte-kit
+frontend/build
+backend/.venv
+backend/.pytest_cache
+backend/__pycache__
+**/__pycache__
+**/*.pyc
+
+# Dev-only artifacts; not needed in the image.
+.git
+.github
+docs/photosift_reference
+
+# OS / editor noise.
+.DS_Store
+Thumbs.db
+
+# Secrets — never bake into the image; the container reads .env at
+# runtime from a bind mount or env_file.
+.env
+.env.local
+*.local
+
+# Curator runtime data — lives in volumes, not in the image.
+curator.db
+curator.db-journal
+curator.db-wal
+curator.db-shm

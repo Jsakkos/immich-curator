@@ -1,0 +1,55 @@
+# Immich Curator — homelab compose file.
+#
+# Drops alongside the existing ``~/froods/immich/`` service. The Traefik
+# labels and ``proxy`` network match the homelab convention sampled from
+# ``~/froods/immich/docker-compose.yaml``: Cloudflare cert resolver, the
+# ``https`` entrypoint, and a single shared external ``proxy`` network
+# (containers reach each other by container name on that network — the
+# curator hits Immich at ``http://immich_server:2283``).
+#
+# Run sequence on the homelab:
+#
+#   1. cd ~/froods/immich-curator
+#   2. ./../decrypt_envs.sh       (or write .env manually)
+#   3. docker compose up -d --build
+
+services:
+  immich-curator:
+    build: .
+    image: immich-curator:latest
+    container_name: immich_curator
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # SQLite DB lives in the data volume so it survives image rebuilds.
+      - ./data/db:/root/.local/share/immich-curator
+      # Thumbnail cache — gc'd per-run, but stable across restarts so
+      # the filesystem doesn't churn between runs.
+      - ./data/cache:/root/.cache/immich-curator
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.immich-curator.rule=Host(`curator.toolstowelsandfroods.com`)
+      - traefik.http.routers.immich-curator.tls.certresolver=cloudflare
+      - traefik.http.routers.immich-curator.entrypoints=https
+      - traefik.http.routers.immich-curator.tls=true
+      - traefik.http.services.immich-curator.loadbalancer.server.port=8000
+      - homepage.group=Media
+      - homepage.name=Immich Curator
+      - homepage.icon=immich
+      - homepage.href=https://curator.toolstowelsandfroods.com
+      - homepage.description=Anthropic-curated album proposals for Immich
+      - com.centurylinklabs.watchtower.enable=true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  proxy:
+    external: true

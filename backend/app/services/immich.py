@@ -3,9 +3,13 @@
 Thin httpx wrapper around the public Immich REST API. Stays narrow on
 purpose: only the endpoints the curator needs.
 
-API surface assumptions are pinned to Immich v1.110+ at time of writing
-(2026-05); a startup probe verifies the server-info version and refuses
-to start against an unsupported version.
+API surface assumptions are pinned to Immich v2.x at time of writing
+(validated against v2.7.5, 2026-05). The v1→v2 boundary renamed
+``/api/server-info/*`` to ``/api/server/*`` (covering ``ping`` and
+``version``); other surfaces we hit (``/api/people``,
+``/api/search/metadata``, ``/api/assets/{id}``, ``/api/albums``) carried
+over unchanged. A startup probe verifies the server version and refuses
+to start against an unsupported one.
 
 The client is read-mostly. The only write is `create_album`, which the
 commit step uses. No update / delete on existing Immich data ever.
@@ -22,8 +26,10 @@ import httpx
 from pydantic import BaseModel, Field
 
 # Minimum Immich version we've validated against. Probed at startup;
-# below this we log a warning and proceed.
-MIN_IMMICH_VERSION = (1, 110, 0)
+# below this we log a warning and proceed. v2.0 is the boundary where
+# ``/api/server-info/*`` became ``/api/server/*`` — older v1 servers
+# would 404 on the paths below.
+MIN_IMMICH_VERSION = (2, 0, 0)
 # Per-request timeout. Big lists pull lots of pages, so this is per-page.
 DEFAULT_TIMEOUT_S = 30.0
 # Page size for paginated endpoints. Immich caps `take` at 1000 in
@@ -131,7 +137,7 @@ class ImmichClient:
     async def ping(self) -> None:
         """Health probe. Raises ImmichClientError on failure."""
         try:
-            r = await self.http.get("/api/server-info/ping")
+            r = await self.http.get("/api/server/ping")
             r.raise_for_status()
         except httpx.HTTPStatusError as e:
             raise ImmichClientError(
@@ -142,7 +148,7 @@ class ImmichClient:
             raise ImmichClientError(f"Immich unreachable: {e}") from e
 
     async def server_version(self) -> tuple[int, int, int]:
-        r = await self.http.get("/api/server-info/version")
+        r = await self.http.get("/api/server/version")
         r.raise_for_status()
         v = r.json()
         return (int(v["major"]), int(v["minor"]), int(v["patch"]))
@@ -297,13 +303,19 @@ class ImmichClient:
 
 
 def _coerce_asset(raw: dict) -> ImmichAsset:
-    """Flatten Immich's nested `exifInfo` into the flat fields ImmichAsset
-    expects, and map `people` -> ImmichFace. Done here so the upstream
-    BaseModel can stay flat."""
+    """Flatten Immich's nested ``exifInfo`` into the flat fields
+    ``ImmichAsset`` expects, and map ``people`` → ``ImmichFace``. Done
+    here so the upstream BaseModel can stay flat."""
     flat = dict(raw)
     exif = raw.get("exifInfo") or {}
-    flat["exifInfo_imageWidth"] = exif.get("imageWidth")
-    flat["exifInfo_imageHeight"] = exif.get("imageHeight")
+    # Immich v2 surfaces ``width`` and ``height`` at the top level and
+    # leaves the corresponding ``exifInfo.imageWidth/imageHeight`` empty.
+    # v1 had them under ``exifInfo`` only. Prefer the top-level values
+    # (the v2 case the resolver depends on for area-ratio math) and fall
+    # back to ``exifInfo`` so the same code keeps working against either
+    # era.
+    flat["exifInfo_imageWidth"] = raw.get("width") or exif.get("imageWidth")
+    flat["exifInfo_imageHeight"] = raw.get("height") or exif.get("imageHeight")
     flat["exifInfo_latitude"] = exif.get("latitude")
     flat["exifInfo_longitude"] = exif.get("longitude")
     # `people` comes back as a list of person objects, each with `faces`.
