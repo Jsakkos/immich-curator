@@ -4,11 +4,19 @@
 **Project root:** `C:\Github\immich-curator\` (Windows dev), `~/froods/immich-curator/` on `jsakkos@192.168.1.122` (server).
 **Scope:** v0.1 only — narrowest end-to-end slice that lets a user curate a real album from a people-mode candidate set.
 
-## Current status (2026-05-04)
+## Current status (2026-05-05)
 
 - ✅ **Setup** — project promoted to repo root; `.gitignore` + `docs/DEV.md` added; initial sync to `~/froods/immich-curator/`.
-- ✅ **M0 — types + cost** (commit `d4a7778`). Pydantic v2 wire types with discriminated unions, `CuratorBrief` + `CuratorJudgment` per SPEC §7, integer micro-USD pricing for Sonnet/Haiku/Opus, Sonnet-fallthrough for unknown models. 31 new tests; full suite 46/46 green. Pricing values pulled from PhotoSift's Jan 2026 reference — re-verify before M2's first live call.
-- ⏭️ **M1 — persistence + partitioner.** Next.
+- ✅ **M0 — types + cost** (commit `d4a7778`). Pydantic v2 wire types with discriminated unions, `CuratorBrief` + `CuratorJudgment` per SPEC §7, integer micro-USD pricing for Sonnet/Haiku/Opus, Sonnet-fallthrough for unknown models.
+- ✅ **M1 — persistence + partitioner.** SQLModel schema (D1) at `backend/app/models/runs.py`; async engine + per-request session at `backend/app/services/db.py`; SPEC §6.1 partitioner at `backend/app/services/partitioner.py` with `MAX_STAGE2_FRAMES_PER_CALL = 30` cap (D2) and missing-timestamp drops surfaced as exclude judgments (D4); `runs.create_run` replaces the M0 stub; `GET /api/v1/runs/{id}` ships in `backend/app/routers/runs.py`; FastAPI app entry at `backend/app/main.py`; SvelteKit placeholder at `/runs/[id]` closes the silent 404. 70/70 tests green.
+- ✅ **M2 — Anthropic client + prompt spine + thumbnail cache.** Generic Stage 1/2 spine at `backend/app/curator/prompts.py` (`record_brief` tool name, SPEC §7.2 rubric, `CURRENT_PROMPT_VERSION = 2`); async raw-httpx client at `backend/app/curator/anthropic_client.py` with structural cache-control (Stage 2 system block carries `cache_control: ephemeral`, Stage 1 does not) and exponential backoff `[1, 4, 16]` honoring `retry-after`; thumbnail prefetch + GC at `backend/app/services/thumbnails.py`. The `2024-07-31` prompt-caching beta header is **not** sent — caching is GA in 2026 (D6/D7 in DECISIONS.md).
+- ✅ **M3a — Pipeline orchestrator.** End-to-end orchestrator at `backend/app/services/pipeline.py` (Stage 1 → Stage 2 with sem=2 concurrency → deterministic Stage 3 assembler → persist → mark complete); per-run progress pubsub at `backend/app/services/progress.py` with snapshot-then-tail semantics; cost accumulator at `backend/app/services/cost_tracker.py`; deterministic album assembly at `backend/app/services/assembler.py` per SPEC §7.3 with explicit drop counters; fire-and-forget background scheduler at `backend/app/services/scheduler.py` (D8 — `asyncio.create_task`); `GET /api/v1/runs/{id}/stream` SSE endpoint; people router enqueues after `create_run`. Privacy invariant enforced in `pipeline._assert_no_uuids` before any `prompt_log` write.
+- ✅ **M3b — Cost ceiling enforcement + Stage 2 retry semantics + live smoke.** `cost_tracker.check_ceiling` + `CostCeilingExceeded` (D11 — per-call check before request fires); `cost.stage2_estimate_cents` for projection; pipeline gains two ceiling-check call sites (post-Stage-1 against full Stage 2 fan-out projection, per-Stage-2 call against remaining sub-events) plus a typed `except CostCeilingExceeded` branch that writes a descriptive `Run.error`. Stage 2 wrong-shape retry semantics per SPEC §12: validate `len(judgments) == len(frames)`, retry once with `extra_user_text` reminder appended (D9 — kept in pipeline so client stays transport-only); on second mismatch, skip persisting and emit `STAGE2_PROGRESS` with `failed_sub_event_id` (D10 — failed sub-events have zero judgments rows, M4 detects via `len() == 0`). Live smoke at `backend/tests/test_live_smoke.py` env-gated by `CURATOR_LIVE_TEST_KEY`: full pipeline round-trip + dedicated `cache_creation_input_tokens > 0 / cache_read_input_tokens > 0` assertion that validates the structural cache prefix against real Anthropic. **Full suite: 132/132 green + 2 skipped live tests** (8 new: 3 cost_tracker ceiling + 4 pipeline (halts after Stage 1, halts mid-Stage-2, retry once, skip after twice) + 1 router pre-flight). Cache-hit-rate spike still pending — run live smoke before merging to a real deployment.
+- ✅ **M4 — Review UI + album commit.** `Run.brief_json` column added so Stage 1's brief survives across requests; pipeline persists it after Stage 1 inside the same `session_scope` as the `PromptLog` + `record_call` write so the three land atomically. `GET /api/v1/runs/{id}` now returns the full review-UI payload — `brief`, judgments grouped by sub-event, the assembler's album recomputed on-the-fly from persisted judgments (so user_override edits reflect on next GET without a denormalized album table), and a typed `excluded_counts` shape (`by_action`, `by_violation`, `by_score`, `by_dedup`, `missing_timestamp`, `failed_sub_event_count`). New endpoints: `PATCH /runs/{id}/judgments/{asset_id}` (persists `user_override` ∈ `{include, exclude, null}`; immutable `suggested_action` preserved for audit) and `POST /runs/{id}/commit` (idempotent on `Run.immich_album_id` — re-commit hits `PUT /albums/{id}/assets` instead of `POST /albums`, so a double-click cannot race-create two albums; resolves final asset list via `effective_action = user_override or suggested_action`, ordered by sub-event ordinal then `-album_inclusion_score`). New `app/routers/assets.py`: `GET /api/v1/assets/{id}/thumbnail` proxy that adds the Immich `x-api-key` header server-side (key never reaches the browser; 401 from Immich → 502 with "update settings" hint, 404 passes through). Frontend: `frontend/src/lib/components/{RunHeader,SubEventSection,FrameCard,ExcludedPanel}.svelte` (Svelte 5 runes; SPEC §10 layout — header with editable title + cost subtitle + targets/scope, per-sub-event sections with rank-ordered frame cards, collapsed Excluded panel with three sub-panels for runners-up / violators / missing-timestamp); `frontend/src/lib/api/runs.ts` extended with `streamRun(id, cb)` (EventSource wrapper), `patchJudgment(runId, assetId, override)`, `commitRun(runId, name, description?)`, `thumbnailUrl(assetId, size)` URL helper. The page subscribes to SSE while `status ∈ {pending, running}` and re-fetches the full run state on each milestone (stage1_complete / stage2_progress / stage3_complete / done / failed) — a strict "always GET → render" path that avoids merging progress events into the in-memory store. **Full suite: 149/149 green + 2 skipped live tests** (17 new: 7 augmented GET + PATCH coverage + 4 commit (create / idempotent re-commit / honors user_override / 400 paths) + 6 thumbnail-proxy (header forwarding / 401→502 / 404 passthrough / size validation / default size)).
+- ✅ **M5a — Config service + settings router (backend).** `backend/app/services/config.py` rewritten as keyring-first / env-fallback (D12 — `_get` reads keyring then falls through to env on `NoKeyringError`; `set_anthropic_key` / `set_immich_credentials` raise `NoKeyringError` on headless deploys for the router to translate to 503). `@lru_cache` decorators dropped because credentials are now mutable at runtime via the settings UI. New `backend/app/routers/config.py` with `GET /api/v1/config` (presence-bools + `source: "keyring"|"env"`, never echoes secret bodies), `POST /config/anthropic` + `POST /config/immich` (204 on success / 503 on no-keyring), `POST /config/test` (round-trips both APIs, surfaces 401 distinctly per side, returns Immich version on success), and `GET /config/disclosure` (most recent `PromptLog` row for the SPEC §13 "what gets sent to Anthropic" panel — `available=False` when no runs have happened yet). `keyring>=24.0` added to `backend/pyproject.toml`. `app/main.py` wires the router. Privacy invariant: the `_FakeKeyring` test (`tests/test_config.py`) asserts that `GET /config` does not contain the stored secret bodies anywhere in its response text — belt + suspenders for D12. **Full suite: 168/168 green + 2 skipped live tests** (19 new: 8 service-level keyring read/write/source detection + 11 router covering 503 paths, secret-omission, 401 surfacing, version readout, disclosure unavailable/latest, and 422 on empty key). **D13 added** — defers session-cookie auth (SPEC §9) to v0.x. M5b (frontend settings page + first-run gate) and M5c (Docker packaging) still ahead.
+- ✅ **M5b — Frontend settings page + first-run gate.** SvelteKit build chain scaffolded for the first time: `frontend/{package.json,svelte.config.js,vite.config.ts,tsconfig.json}` + `src/{app.html,app.d.ts}`. Pinned to SvelteKit 2 + Svelte 5 + `@sveltejs/adapter-static@^3` (SPA mode via `fallback: 'index.html'`). Vite dev proxy forwards `/api/*` to FastAPI on :8000 so the same `fetch('/api/v1/...')` paths in the bundle work under both `npm run dev` and the production Docker mount. New `frontend/src/lib/api/config.ts` mirrors the runs.ts pattern (jsonFetch + `ApiError` reused from people.ts; 204 handling for the POST endpoints). New `frontend/src/routes/+layout.svelte` provides the nav chrome plus the client-side first-run gate — fetches `getConfig()` on mount and `goto('/settings', { replaceState: true })` whenever any credential is missing. Includes a "source: keyring | env" badge so the user can tell at a glance which storage path is active. New `frontend/src/routes/+page.svelte` is a tiny landing page closing the literal-root 404. New `frontend/src/routes/settings/+page.svelte` has three sections (Anthropic creds with masked input + status dot, Immich creds + URL field, "what gets sent to Anthropic" disclosure rendered from `GET /config/disclosure`) plus an env-source banner that warns saves will 503 in the Docker shape. **`npm run check`: 0 errors, 0 warnings; `npm run build`: clean static bundle in `frontend/build/`.**
+- ✅ **M5c — Docker packaging + server smoke + Immich v2 path migration.** Multi-stage `Dockerfile` (Node 20 alpine builds the SvelteKit static; Python 3.12-slim runs uvicorn) with `libsecret-1-0` installed in the runtime stage so the `keyring` import doesn't fail at process start (calls still fall through to env vars per D12 since dbus isn't running). `docker-compose.yml` follows the homelab `~/froods/` convention (Traefik labels skeleton — exact `Host(...)` / cert-resolver values to be lifted from a sibling service at PR time, attaches to external `traefik` + `immich` networks, mounts `./data/{db,cache}` as volumes). `.env.example` documents the env-var fallback shape. `.dockerignore` keeps `node_modules`, `.svelte-kit`, build outputs, `__pycache__`, `.env`, and `curator.db*` out of the build context. `backend/app/main.py` gained a conditional `StaticFiles(directory="../static", html=True)` mount last in the route table — the directory presence guard means existing tests don't see it, but the production image (where `/app/static` exists) gets the SPA fallback. `README.md` rewritten end-to-end (project structure, local dev with both backend + frontend, homelab deploy flow, architectural rules summary). **Backend suite still 168/168 + 2 skipped after the main.py change.** **Server smoke green (2026-05-05):** image built on `jsakkos@192.168.1.122`, compose service brought up on the homelab `proxy` network with Traefik labels matching sibling conventions (Cloudflare cert resolver, `https` entrypoint, Homepage dashboard labels, Watchtower opt-in), `/api/v1/config/test` reports `anthropic: ok` + `immich: ok / version: 2.7.5` from inside the running container against real Anthropic + the homelab's Immich. **Four bugs surfaced and fixed during the on-server smoke (2026-05-05):** (1) Immich v2.0 renamed `/api/server-info/*` → `/api/server/*` — `backend/app/services/immich.py` patched, `MIN_IMMICH_VERSION` bumped from `(1, 110, 0)` to `(2, 0, 0)`. (2) v2 moved asset `width`/`height` from `exifInfo.imageWidth/imageHeight` to top-level keys; `exifInfo` is now empty by default, which made `_coerce_asset` produce `width=None` for every asset and the resolver bail with `_evaluate_scope → None`, manifesting as "0 candidates / 877 excluded by filters" on Ruth Hargreaves' picker preview. Patched to read top-level first with exifInfo fallback for v1 compat. (3) Person picker thumbnails were emitted as direct Immich URLs (`{base_url}/api/people/{id}/thumbnail`), which the browser couldn't reach (Docker-internal hostname) and couldn't authenticate to (no x-api-key in browser). Added `GET /api/v1/people/{id}/thumbnail` proxy in `routers/people.py` mirroring the M4 asset thumbnail proxy; `PersonCard.thumbnail_url` now points at the proxy path. (4) Stage 1 fired but Anthropic rejected the request with `messages.0.content.1.image.source.base64: The image was specified using the image/jpeg media type, but the image appears to be a image/webp image` — Immich v2's `size=thumbnail` and `size=preview` endpoints serve WebP regardless of the prefetcher's `.jpg` filename suffix. Replaced extension-based detection in `app.curator.anthropic_client._media_type_for` with magic-byte detection (`_media_type_for_bytes`): inspects the first 12 bytes for the JPEG / PNG / WebP / GIF signatures Anthropic accepts, falls back to JPEG. Tests **184/184 + 2 skipped** (16 new across the v2/UI/auth fixes: 5 `_coerce_asset` v1/v2 dialect + 5 person thumbnail proxy + 6 magic-byte detection). Server smoke after each fix: `POST /people/preview` → 877 candidates; `GET /api/v1/people/{id}/thumbnail` → 200 image/jpeg; Stage 1 image blocks now declare `image/webp` correctly.
+- ✅ **v0.1 ACCEPTANCE (2026-05-05).** Full end-to-end curate run completed against the real homelab Immich: people-mode candidate selection (2 targets, inclusive scope) → Stage 1 brief → Stage 2 per-sub-event judgments → Stage 3 deterministic assembly → review UI → user committed → real album landed in Immich. **First-run cost calibration:** ~$0.60 actual for ~70 photos / 2 people on Sonnet 4.6, vs the `cost.estimate_cents_for_run` heuristic projecting ~8¢ — **roughly 7× under-projection.** The estimator's heuristic (Stage 1 ≈ 4¢, Stage 2 ≈ 2¢ × ceil(N/60)) is a v0.2 calibration target; in the meantime the per-call ceiling check (D11) catches the under-projection at runtime so users don't pay surprise bills. v0.1 ships.
 
 ---
 
@@ -113,29 +121,78 @@ No DB, no HTTP, no orchestration. ~250 LOC.
 
 ### M1 — Persistence + sub-event partitioner
 
-**Files:**
-- `backend/pyproject.toml` — pin: `fastapi`, `uvicorn[standard]`, `httpx`, `pydantic>=2`, `sqlmodel`, `aiosqlite`, `keyring` (defer real use to M5), `pytest`, `pytest-asyncio`, `anthropic` (only if I decide to use the SDK in M2; otherwise drop). Justify each in commit body.
-- `backend/app/services/db.py` — `init_db()`, `get_session()` FastAPI dependency. SQLite at `~/.local/share/immich-curator/curator.db` per `CLAUDE.md`. WAL mode. **Document the choice (raw SQL vs SQLModel for async aiosqlite) in `docs/DECISIONS.md`.** Default recommendation: SQLModel for the typed-row-as-API-response convenience, but verify async story works before committing.
-- `backend/app/migrations/0001_initial.sql` — schema from `SPEC.md` §8 verbatim. Plus three additions:
-  1. `schema_version` one-row table (`SELECT version FROM schema_version` returns the current applied migration ordinal). Cheap insurance.
-  2. `prompt_log` table (`run_id`, `stage` ENUM-as-text {stage1, stage2, stage3_narrative}, `sub_event_id` nullable, `system_text` TEXT, `user_text_preview` TEXT, `prompt_version` INTEGER, `created_at` TIMESTAMP). Required for `SPEC.md` §13 "what gets sent to Anthropic" disclosure in M5; retrofitting later is annoying.
-  3. `runs.cost_ceiling_cents INTEGER NOT NULL DEFAULT 200` — currently only in the request body; persist so mid-run check (M3b) can consult it.
-- `backend/app/services/partitioner.py` — pure async function `async partition(candidates: list[CandidateAsset]) → list[SubEvent]` per `SPEC.md` §6.1:
-  - Sort by `captured_at`. Break on `gap > 90min` OR (`gap > 30min` AND haversine GPS distance > 500m) OR (date change AND `gap > 6h`).
-  - Post-process: merge sub-events with <3 assets into temporal neighbor.
-  - Recursive split when `> 80` assets — for v0.1, fall back to time-bisect only (the spec says "by phash cluster centroids"; phash isn't on `ImmichAsset` and we're not adding face/image processing per `CLAUDE.md`). Document the deferral.
-  - **CRITICAL:** also chunk any sub-event whose Stage 2 max_tokens budget (`220 * len`) exceeds Sonnet's output cap. PhotoSift's reference uses `220 * cluster_size` (`api.rs:178`); 36 frames × 220 ≈ 7920 tokens is close to typical caps. Add a `MAX_STAGE2_FRAMES_PER_CALL = 30` constant; sub-events larger than that split for Stage 2 purposes (separate from partitioner's >80 hard split). The partitioner can return sub-events that the Stage 2 caller then chunks; OR the partitioner already enforces the smaller cap. Decide in this PR; document in DECISIONS.md.
-- `backend/app/models/runs.py` — Pydantic models for the new tables: `RunRow`, `SubEventRow`, `JudgmentRow`, `PersonPresenceRow`, `PromptLogRow`. Plus a domain `SubEvent` model (matches `SPEC.md` §6.2: `id`, `asset_ids`, `start_time`, `end_time`, `centroid_gps`, `asset_count`, optional `title`, `summary`).
-- `backend/app/routers/people.py` — replace `_enqueue_run` stub: persist a `runs` row with full `spec_json`, `intent`, `narrative`, `model`, `prompt_version`, `cost_ceiling_cents`, status `pending`. Return its real id. **Reject `narrative=true` with 400** ("not yet supported in v0.1") — M4/v0.3 lifts this. The Svelte form continues to expose the checkbox; backend rejects so the user sees a clear error rather than a silent drop.
-- `backend/app/routers/runs.py` — new router. `GET /api/v1/runs/{id}` returns the row. (The other run endpoints land in M3+.)
-- `frontend/src/routes/runs/[id]/+page.svelte` — placeholder page. Loads `getRun(id)`, displays "Run #N — status: pending" or similar. Removes the silent 404 and gives M2/M3 a manual-test target.
-- `frontend/src/lib/api/runs.ts` — `getRun(id) → RunRow` typed against `lib/api/types.ts`.
+**Confirmed decisions** (full rationale in `docs/DECISIONS.md`):
+- **D1** — SQLModel + async SQLAlchemy as the persistence layer; Alembic deferred to v0.2. Schema source of truth lives in `models/runs.py`; `init_db()` calls `SQLModel.metadata.create_all`.
+- **D2** — Partitioner enforces `MAX_STAGE2_FRAMES_PER_CALL = 30` (one chokepoint; sub-events land in DB at the right grain).
+- **D4** — Assets with missing `captured_at` are dropped from the partitioner and persisted as `judgments` rows with `suggested_action='exclude'`, `reason='missing_timestamp'`. M4's Excluded panel renders them via the same path as other excludes — no new "excluded_by_partitioner" table.
+- **D5** — DB stores GPS as `centroid_lat`, `centroid_lon` (two REAL columns). The SQLModel exposes a `@property centroid_gps -> tuple[float, float] | None` for domain code.
 
-**Tests:**
-- Schema applies cleanly to a fresh in-memory aiosqlite.
-- Partitioner: table-driven (mirror `test_people_resolver.py` style) — single asset, two assets within a sub-event, two assets across a 90-min break, GPS-driven break, day-rollover break, sub-events <3 merged, sub-events >80 split, Stage-2-frame cap split.
-- Run persistence: POST creates a row in `pending` with the spec round-tripping cleanly.
-- `narrative=true` returns 400.
+**Files:**
+
+- **`backend/pyproject.toml`** *(new)* — Hatchling backend; `requires-python = ">=3.12"`. Runtime deps: `fastapi`, `uvicorn[standard]`, `httpx`, `pydantic>=2`, `sqlmodel`, `sqlalchemy[asyncio]`, `aiosqlite`. Dev deps: `pytest`, `pytest-asyncio`. No Anthropic SDK (M2 will use raw `httpx` mirroring `services/immich.py`); no `keyring` (M5).
+- **`backend/app/models/runs.py`** *(new)* — single source of truth for the schema (per D1).
+  - SQLModel `table=True` classes — column types mirror SPEC §8 verbatim:
+    - `Run` — `id`, `created_at`, `mode`, `spec_json`, `intent`, `narrative` (bool), `model`, `prompt_version`, `status`, `cost_cents`, `cost_ceiling_cents` (default 200), `error`, `immich_album_id`.
+    - `SubEvent` — `id`, `run_id` (FK), `ordinal`, `start_time`, `end_time`, `centroid_lat`, `centroid_lon`, `title`, `summary`, `asset_count`. `@property centroid_gps -> tuple[float, float] | None` (D5).
+    - `SubEventAsset` — join table: `sub_event_id` (FK), `asset_id`, `position`. Composite PK on `(sub_event_id, asset_id)`. Models the n-to-many `sub_event ↔ asset` relationship without stuffing JSON into a TEXT column.
+    - `Judgment` — per SPEC §8. UNIQUE `(run_id, asset_id)`. M1 writes rows here only for missing-timestamp drops (D4); M3a writes the rest.
+    - `PersonPresence` — composite PK `(run_id, asset_id, person_id)`, `bbox_area_ratio`, `is_primary`.
+    - `PromptLog` — `id`, `run_id`, `stage`, `sub_event_id` (nullable), `system_text`, `user_text_preview`, `prompt_version`, `created_at`. M5 reads this for the SPEC §13 "what gets sent to Anthropic" disclosure.
+  - Domain `SubEventDomain` (no `table=True`) — what the partitioner returns. Has `asset_ids: list[str]`. The persistence layer expands these into `SubEventAsset` rows.
+  - Converter `subevent_domain_to_table(domain, run_id, ordinal) -> tuple[SubEvent, list[SubEventAsset]]`.
+- **`backend/app/services/db.py`** *(new)*
+  - `DB_PATH = Path.home() / ".local/share/immich-curator/curator.db"`.
+  - `engine = create_async_engine("sqlite+aiosqlite:///" + str(DB_PATH), echo=False, future=True)`.
+  - `async_session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)`.
+  - `async def init_db()`: mkdir parent; `PRAGMA journal_mode=WAL`; `await conn.run_sync(SQLModel.metadata.create_all)`. Idempotent; safe to call on every startup.
+  - `async def get_session() -> AsyncIterator[AsyncSession]`: FastAPI dep; yields a session per request, commits on clean exit, rolls back on exception.
+- **`backend/app/services/partitioner.py`** *(new)* — pure `async def partition(candidates: list[CandidateAsset]) -> PartitionResult` per SPEC §6.1:
+  - `PartitionResult(sub_events: list[SubEventDomain], dropped: dict[str, list[str]])`.
+  - Parse `captured_at` (ISO8601 string per `models/people.py`); drop `None` into `dropped["missing_timestamp"]` (D4).
+  - Sort, walk consecutive pairs: break on `gap > 90min` OR (`gap > 30min` AND haversine > 500m) OR (date change AND `gap > 6h`).
+  - Post-process: merge sub-events with <3 assets into temporal neighbor; time-bisect any sub-event with >80 assets (phash-aware split deferred to v0.3 per SPEC §6.1 — log a TODO); time-bisect any sub-event with >30 assets (D2).
+  - Module-private haversine helper. ~50 lines; trivially testable; no I/O.
+- **`backend/app/services/runs.py`** *(new — split from routers for testability)*
+  - `async def create_run(session: AsyncSession, spec: PeopleSpec, body: PeopleRunRequest, candidates: list[CandidateAsset]) -> int`:
+    1. Insert `Run` row with `mode='people'`, `spec_json=spec.model_dump_json()`, `intent`, `narrative=False` (rejected at the route layer), `model=DEFAULT_MODEL` from `app.curator`, `prompt_version=0` (M2 will define `CURRENT_PROMPT_VERSION`; M1 leaves a TODO), `status='pending'`, `cost_ceiling_cents=body.cost_ceiling_cents or 200`. Flush for `run.id`.
+    2. Run partitioner; for each `SubEventDomain`, convert via `subevent_domain_to_table`, insert `SubEvent` (flush for id) + bulk-insert its `SubEventAsset` rows.
+    3. For each candidate's `target_presences`, insert `PersonPresence` rows.
+    4. For each `dropped["missing_timestamp"]` asset, insert a `Judgment` row with `suggested_action='exclude'`, `reason='missing_timestamp'`, `is_keeper=False`, scores NULL, `sub_event_id=None`.
+    5. Commit. Return `run.id`.
+- **`backend/app/routers/people.py`** *(modify)*
+  - Replace `_enqueue_run` stub at line 226–231 with a call to `runs.create_run`.
+  - Add `narrative=True` 400 short-circuit before the create call. Message: `"narrative path not yet supported in v0.1"`.
+  - Update `_estimate_cost` at line 199–208 to call `cost.estimate_cents_for_run` from M0; drop the inline helper.
+- **`backend/app/routers/runs.py`** *(new)*
+  - `GET /api/v1/runs/{id}` returns the `Run` row joined with its `SubEvent`s. 404 on missing.
+  - That's the only endpoint M1 needs. M3a adds `/stream`; M4 adds `/commit` and `PATCH /judgments`.
+- **`backend/app/main.py`** *(modify or create — verify)* — mount the `runs` router under `/api/v1`; add `await init_db()` startup hook.
+
+**Frontend:**
+
+- **`frontend/src/routes/runs/[id]/+page.svelte`** *(new — placeholder)* — loads `getRun(id)`, displays `Run #{id} — status: {status}` and the sub-event list. Closes the silent 404 the form currently redirects into. Svelte 5 runes; mirror `PersonPicker.svelte`.
+- **`frontend/src/lib/api/runs.ts`** *(new)* — `getRun(id) -> Run` typed against `lib/api/types.ts`.
+
+**Tests:** all under `backend/tests/`. Mirror `test_people_resolver.py` (`AsyncMock` + table-driven). Per-test fresh `:memory:` engine via a `pytest_asyncio` fixture.
+
+- **`test_db.py`** — `init_db` against `:memory:` materializes all tables; second call is idempotent.
+- **`test_partitioner.py`** — table-driven, one test per SPEC §6.1 rule:
+  - empty input → `[]`, no drops
+  - one asset → one sub-event
+  - two assets, gap < 90min → one sub-event
+  - two assets, gap > 90min → two sub-events
+  - GPS-driven break (gap 35min, distance 600m → break)
+  - day-rollover break (8h gap across midnight → break)
+  - `captured_at=None` → asset in `dropped["missing_timestamp"]`, not in any sub-event
+  - merge-small (sub-event of 2 merges into temporal neighbor)
+  - >80 assets → time-bisect into ≤80 chunks
+  - >30 assets after >80 split → time-bisect into ≤30 chunks (D2)
+- **`test_runs_service.py`** — `create_run` against `:memory:` SQLModel session: persists `Run` (spec round-trips via `PeopleSpec.model_validate_json`), `SubEvent` + `SubEventAsset`, `PersonPresence`. Missing-timestamp candidates land in `judgments` with `reason='missing_timestamp'`.
+- **`test_runs_router.py`** — `narrative=true` returns 400 with the expected message; `GET /api/v1/runs/{nonexistent}` returns 404; end-to-end POST → run id → GET that id matches.
+
+**Running:** `cd backend && python -m pytest tests/ -v`. All 46 existing tests stay green; new tests bring it to ~62.
+
+**What this milestone explicitly does NOT do:** no Anthropic client (M2), no background pipeline (M3a), no SSE (M3a), no mid-run cost ceiling enforcement (M3b), no commit endpoint (M4), no keyring (M5), no phash-aware partitioning (deferred to v0.3 per SPEC §6.1).
 
 ### M2 — Anthropic client + prompt spine + thumbnail cache
 
@@ -250,14 +307,17 @@ Hardcoded 4-asset sub-event, hardcoded brief, two consecutive Stage 2 calls agai
 
 ---
 
-## 5. Decisions deferred to per-PR DECISIONS.md notes
+## 5. Decisions
 
-These are real choices that affect M1–M3 and warrant a written rationale:
-1. **SQLModel vs. raw aiosqlite + Pydantic.** Async SQLModel has historical sharp edges; verify before committing.
-2. **TaskGroup vs. memory_object_stream queue** for the scheduler. Single-process, in-memory; both work; pick one and document why.
-3. **Sub-event size cap for Stage 2.** Whether the partitioner enforces `MAX_STAGE2_FRAMES_PER_CALL = 30` directly, or returns larger sub-events that the Stage 2 caller chunks. Current proposal: partitioner enforces (one chokepoint).
-4. **Whether `anthropic-beta: prompt-caching-2024-07-31` is still required.** Verify with current Anthropic docs in M2.
-5. **Tool name change → `CURRENT_PROMPT_VERSION = 2` on day one** (PhotoSift's reference uses `record_shoot_summary`; spec uses `record_brief`; the prompt body references the tool by name).
+Resolved decisions live in `docs/DECISIONS.md`. Open items still affecting M2–M3:
+
+1. ~~**SQLModel vs. raw aiosqlite + Pydantic.**~~ → **D1 in DECISIONS.md**: SQLModel + async SQLAlchemy.
+2. **TaskGroup vs. memory_object_stream queue** for the scheduler (M3a). Single-process, in-memory; both work; pick one and document why.
+3. ~~**Sub-event size cap for Stage 2.**~~ → **D2 in DECISIONS.md**: Partitioner enforces `MAX_STAGE2_FRAMES_PER_CALL = 30`.
+4. **Whether `anthropic-beta: prompt-caching-2024-07-31` is still required** (M2). Verify with current Anthropic docs.
+5. **Tool name change → `CURRENT_PROMPT_VERSION = 2` on day one** (M2). PhotoSift's reference uses `record_shoot_summary`; spec uses `record_brief`; the prompt body references the tool by name.
+
+Also captured in `docs/DECISIONS.md`: **D4** (missing-timestamp assets become `judgments` excludes, no new table) and **D5** (GPS as two REAL columns + `@property centroid_gps`).
 
 ---
 
