@@ -100,17 +100,29 @@ def actual_cost_cents_for_usage(model: str, usage: Usage) -> int:
     return (micro_usd + 5_000) // 10_000
 
 
-# Per-stage cost anchors, calibrated for Sonnet 4.6 at Jan 2026 pricing.
-# These are the "approx cents per call" values from `SPEC.md` §7.4.
-# Refine empirically once we have ≥10 real-run data points.
-_STAGE1_BASE_CENTS_SONNET = 4  # one call per run; thumbs + brief
-_STAGE2_BASE_CENTS_SONNET = 2  # one call per sub-event with cache hit
+# Per-stage cost anchors, calibrated against the v0.1 acceptance run
+# (~$0.60 actual for ~70 photos / 2 sub-events on Sonnet 4.6).
+#
+# **Why we moved off the SPEC §7.4 numbers:** the original heuristic
+# (4¢ Stage 1 + 2¢ × ceil(N/60) Stage 2) under-projected by ~7× at v0.1
+# ship. Image-input tokens dominate Stage 2 cost — at 1440px per frame,
+# Anthropic counts each image as ~1500–2500 vision tokens, so a 30-frame
+# call costs ~25–30¢ on Sonnet, not 2¢. The cached system prefix is
+# small relative to per-call image input, so the cache discount on
+# subsequent calls is rounding error against the dominant fresh-image
+# cost. Per-frame is a cleaner unit than per-call for that reason.
+#
+# Re-derive these constants when CallUsage telemetry has ≥10 real-run
+# data points (M1 / D15) — see `docs/PLAN_v0.2.md` §7 verification.
+_STAGE1_BASE_CENTS_SONNET = 4  # one call per run, mostly low-res thumbs
+_STAGE2_PER_FRAME_CENTS_SONNET = 1  # ~1¢ per Stage 2 frame on Sonnet 4.6
 _STAGE3_NARRATIVE_BASE_CENTS_SONNET = 8  # one call per narrative run
 
-# Roughly one Stage 2 call per 60 candidate assets, given the
-# partitioner's targeting (sub-events of 30–80 assets, with the Stage 2
-# frame cap chunking large ones).
-_ASSETS_PER_STAGE2_CALL = 60
+# Used by the per-call ceiling check below: a sub-event in the worst
+# case carries ``MAX_STAGE2_FRAMES_PER_CALL`` frames after the
+# partitioner's cap. Conservative — a smaller call costs less, and we'd
+# rather over-project here than let a runaway sub-event slip past.
+_STAGE2_MAX_FRAMES_PER_CALL = 30
 
 
 def estimate_cents_for_run(
@@ -118,47 +130,43 @@ def estimate_cents_for_run(
 ) -> int:
     """Pre-flight cost estimate in cents.
 
-    Combines the SPEC §7.4 heuristic (4¢ Stage 1 + 2¢ × ceil(N/60) Stage 2
-    + 8¢ narrative) with the model's price ratio vs. Sonnet so Haiku
-    runs estimate cheaper and Opus runs estimate more expensive.
-
-    Coarse on purpose. The exact cost is computed per-call via
-    `actual_cost_cents_for_usage`; this estimate exists to surface a
+    Linear in candidate count: 4¢ Stage 1 + 1¢/frame Stage 2 + 8¢
+    narrative on Sonnet, scaled by the model's input-price ratio so
+    Haiku estimates cheaper and Opus more expensive. Coarse on purpose
+    — the exact cost is computed per-call via
+    ``actual_cost_cents_for_usage``; this estimate exists to surface a
     pre-Generate price tag and to gate runs that would obviously blow
     the per-run ceiling."""
     if candidate_count <= 0:
         return 0
-    # Sonnet baseline.
-    stage2_calls = math.ceil(candidate_count / _ASSETS_PER_STAGE2_CALL)
     sonnet_cents = (
         _STAGE1_BASE_CENTS_SONNET
-        + _STAGE2_BASE_CENTS_SONNET * stage2_calls
+        + _STAGE2_PER_FRAME_CENTS_SONNET * candidate_count
         + (_STAGE3_NARRATIVE_BASE_CENTS_SONNET if narrative else 0)
     )
-    # Scale by input-price ratio. Reasonable proxy: input is the
-    # dominant cost component for Stage 2 (where most of the spend is)
-    # given prompt caching halves output dominance.
-    target = prices_for_model(model)
-    scale_num = target.input_per_mtok_micro_usd
-    scale_den = _SONNET_PRICES.input_per_mtok_micro_usd
-    # Round up so we don't under-estimate; users prefer an overestimate
-    # they can absorb to a surprise that breaks the ceiling.
-    return math.ceil(sonnet_cents * scale_num / scale_den)
+    return _scale_to_model(sonnet_cents, model)
 
 
 def stage2_estimate_cents(model: str) -> int:
-    """Per-call Stage 2 cost estimate. Used by the M3b mid-run halt
-    check (`cost_tracker.check_ceiling`). Reuses the SPEC §7.4 anchor
-    of 2¢ per cached Stage 2 call on Sonnet, scaled by the model's
-    input-price ratio so Haiku checks cheaper and Opus checks more
-    expensive.
+    """Per-call Stage 2 cost estimate. Used by the M3b mid-run ceiling
+    check (``cost_tracker.check_ceiling``).
 
-    Round up — same rationale as `estimate_cents_for_run`: a slightly
-    pessimistic budget check is preferable to one that lets a run
-    overshoot."""
+    Conservatively assumes a max-size sub-event: a Stage 2 call after
+    the partitioner's cap carries ≤ ``_STAGE2_MAX_FRAMES_PER_CALL``
+    frames, so the worst-case per-call cost is that many × the per-
+    frame baseline. Smaller sub-events cost less; over-projecting here
+    is the right failure mode for a budget guard."""
+    sonnet_cents = _STAGE2_PER_FRAME_CENTS_SONNET * _STAGE2_MAX_FRAMES_PER_CALL
+    return _scale_to_model(sonnet_cents, model)
+
+
+def _scale_to_model(sonnet_cents: int, model: str) -> int:
+    """Scale a Sonnet-baseline cents figure to ``model`` via input-price
+    ratio. Round up — users prefer a slightly pessimistic estimate to a
+    surprise overshoot."""
     target = prices_for_model(model)
     return math.ceil(
-        _STAGE2_BASE_CENTS_SONNET
+        sonnet_cents
         * target.input_per_mtok_micro_usd
         / _SONNET_PRICES.input_per_mtok_micro_usd
     )

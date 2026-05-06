@@ -40,7 +40,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.curator.types import CuratorBrief, CuratorJudgment, SuggestedAction
-from app.models.runs import Judgment, Run, SubEvent, SubEventAsset
+from app.models.runs import CallUsage, Judgment, Run, SubEvent, SubEventAsset
 from app.services import progress as progress_mod
 from app.services.assembler import assemble
 from app.services.config import get_immich_credentials
@@ -65,6 +65,11 @@ class SubEventOut(BaseModel):
     title: str | None
     summary: str | None
     asset_count: int
+    # M2 / D16: explicit failure surface. Null while the sub-event is
+    # in flight or successfully complete. Populated values:
+    #   - "stage2_retry_exhausted"
+    #   - "cost_ceiling_during_stage2"
+    failure_reason: str | None
 
 
 class JudgmentOut(BaseModel):
@@ -205,17 +210,14 @@ async def get_run(
 
     sub_event_order = [se.id for se in sub_events]
 
-    # Sub-events that ended up with zero judgments AND have any assets
-    # are sub-events Stage 2 either skipped (D10 wrong-shape retry
-    # failure) or hasn't reached yet (run still mid-flight). Surface
-    # the count for the UI; if status is 'complete' it implies the
-    # D10 path; otherwise it's still in progress. The UI uses the run
-    # status to decide which banner to show.
-    failed_sub_event_ids: list[int] = []
-    if run.status in ("complete", "committed"):
-        for se in sub_events:
-            if se.asset_count > 0 and not judgments_by_sub.get(se.id):
-                failed_sub_event_ids.append(se.id)
+    # M2 / D16: explicit failure column replaces the old
+    # "len(judgments) == 0" inference. Now an all-violators sub-event
+    # (zero kept judgments but successfully ranked) is no longer
+    # confused for a failed one. ``failure_reason`` is set by the
+    # pipeline's retry-exhaustion and cost-ceiling paths.
+    failed_sub_event_ids = [
+        se.id for se in sub_events if se.failure_reason is not None
+    ]
 
     target_album_size = brief.target_album_size if brief else 0
     if target_album_size > 0 and judgments_by_sub:
@@ -286,6 +288,7 @@ async def get_run(
                 title=se.title,
                 summary=se.summary,
                 asset_count=se.asset_count,
+                failure_reason=se.failure_reason,
             )
             for se in sub_events
         ],
@@ -309,6 +312,76 @@ async def get_run(
         excluded_counts=excluded,
         failed_sub_event_ids=failed_sub_event_ids,
     )
+
+
+# ---------------------------------------------------------------------------
+# GET /runs/{id}/usage  (M1 — per-call telemetry / cost breakdown)
+# ---------------------------------------------------------------------------
+
+
+class CallUsageOut(BaseModel):
+    """One row from the ``call_usage`` table — telemetry per Anthropic call.
+
+    ``sub_event_id`` is null for Stage 1; populated for Stage 2 with the
+    sub-event the call evaluated. ``cost_cents`` is what
+    ``actual_cost_cents_for_usage`` produced for this call's ``Usage``;
+    summing across rows for a run reproduces ``Run.cost_cents``.
+    """
+
+    stage: str
+    sub_event_id: int | None
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    cost_cents: int
+    created_at: datetime
+
+
+@router.get(
+    "/runs/{run_id}/usage",
+    response_model=list[CallUsageOut],
+)
+async def get_run_usage(
+    run_id: int,
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """Per-call usage breakdown for a run, in temporal order.
+
+    Drives the M1 cost-breakdown disclosure in ``RunHeader.svelte`` and
+    the offline calibration loop (a future maintainer running ad-hoc
+    queries against the ``call_usage`` table to refine
+    ``estimate_cents_for_run``'s constants).
+    """
+    run = (
+        await session.execute(select(Run.id).where(Run.id == run_id))
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    rows = list(
+        (
+            await session.execute(
+                select(CallUsage)
+                .where(CallUsage.run_id == run_id)
+                .order_by(CallUsage.created_at, CallUsage.id)
+            )
+        ).scalars()
+    )
+    return [
+        CallUsageOut(
+            stage=r.stage,
+            sub_event_id=r.sub_event_id,
+            model=r.model,
+            input_tokens=r.input_tokens,
+            output_tokens=r.output_tokens,
+            cache_read_input_tokens=r.cache_read_input_tokens,
+            cache_creation_input_tokens=r.cache_creation_input_tokens,
+            cost_cents=r.cost_cents,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
 
 
 # ---------------------------------------------------------------------------

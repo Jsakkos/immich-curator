@@ -236,7 +236,11 @@ async def run_pipeline(
                         .values(brief_json=brief_result.brief.model_dump_json())
                     )
                     await record_call(
-                        session, run_id, run.model, brief_result.usage
+                        session,
+                        run_id,
+                        run.model,
+                        brief_result.usage,
+                        stage="stage1",
                     )
 
                 await broker.publish(
@@ -340,10 +344,12 @@ async def run_pipeline(
 
                     if len(batch.judgments) != expected:
                         # Second mismatch — give up on this sub-event
-                        # but keep the run going (D10). M4's review UI
-                        # detects the zero-judgments case and renders
-                        # "Section ranking unavailable; review
-                        # manually."
+                        # but keep the run going (D10 / D16). The M4
+                        # review UI uses ``SubEvent.failure_reason`` to
+                        # render "Section ranking unavailable; review
+                        # manually" without false-positiving on
+                        # all-violator sub-events (which legitimately
+                        # have zero kept judgments).
                         log.error(
                             "run %d sub_event %d: shape mismatch on "
                             "retry (got %d, expected %d) — skipping",
@@ -352,6 +358,14 @@ async def run_pipeline(
                             len(batch.judgments),
                             expected,
                         )
+                        async with session_scope() as session:
+                            await session.execute(
+                                update(SubEvent)
+                                .where(SubEvent.id == sub_id)
+                                .values(
+                                    failure_reason="stage2_retry_exhausted"
+                                )
+                            )
                         progress_state["completed"] += 1
                         await broker.publish(
                             run_id,
@@ -442,7 +456,12 @@ async def run_pipeline(
         # brief, any Stage 2 sub-events that completed before the
         # check fired) stays persisted — the run row flips to
         # ``failed`` so the M4 UI can render what was salvaged.
+        # Mark every sub-event that didn't get to run with the
+        # specific failure reason (D16) so the review UI can
+        # distinguish "halted by budget" from "ran but had no
+        # keepers" from "stage2_retry_exhausted".
         log.warning("run %d: cost ceiling exceeded: %s", run_id, e)
+        await _mark_unprocessed_subevents_halted(run_id)
         await _fail_run(run_id, str(e), broker)
     except AnthropicAPIError as e:
         log.exception("run %d: Anthropic error", run_id)
@@ -608,7 +627,14 @@ async def _persist_stage2_batch(
                     reason=j.reason,
                 )
             )
-        await record_call(session, run_id, model, batch.usage)
+        await record_call(
+            session,
+            run_id,
+            model,
+            batch.usage,
+            stage="stage2",
+            sub_event_id=sub_event_id,
+        )
 
 
 async def _load_judgments_by_sub_event(
@@ -646,6 +672,48 @@ async def _load_judgments_by_sub_event(
             )
         )
     return out
+
+
+async def _mark_unprocessed_subevents_halted(run_id: int) -> None:
+    """Set ``failure_reason='cost_ceiling_during_stage2'`` on every
+    sub-event of ``run_id`` that has neither a prior failure_reason nor
+    any persisted judgments. M2 / D16.
+
+    "No persisted judgments" is the right discriminant because Stage 2's
+    persist path writes *all* judgments returned by the model — including
+    excludes and violators. So a sub-event with zero rows in
+    ``judgments`` was definitely never reached.
+
+    The retry-exhaustion path in ``_one_stage2`` writes its own
+    ``failure_reason`` first, so the ``IS NULL`` filter avoids
+    overwriting it. Any sub-event that already failed Stage 2 in a
+    different way keeps its specific reason.
+    """
+    try:
+        async with session_scope() as session:
+            sub_events = list(
+                (
+                    await session.execute(
+                        select(SubEvent).where(SubEvent.run_id == run_id)
+                    )
+                ).scalars()
+            )
+            for se in sub_events:
+                if se.failure_reason is not None:
+                    continue
+                has_judgments = (
+                    await session.execute(
+                        select(Judgment.id)
+                        .where(Judgment.sub_event_id == se.id)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none() is not None
+                if not has_judgments:
+                    se.failure_reason = "cost_ceiling_during_stage2"
+    except Exception:
+        log.exception(
+            "run %d: failed to mark cost-ceiling-halted sub-events", run_id
+        )
 
 
 async def _fail_run(

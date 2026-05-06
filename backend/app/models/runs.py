@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, Integer, UniqueConstraint
+from sqlalchemy import Column, ForeignKey, Index, Integer, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 
@@ -79,6 +79,17 @@ class SubEvent(SQLModel, table=True):
     title: Optional[str] = None
     summary: Optional[str] = None
     asset_count: int = Field(nullable=False)
+    # Free-text vocabulary (D16). Populated by the pipeline when Stage 2
+    # gives up on this sub-event:
+    #   - ``"stage2_retry_exhausted"`` — wrong-shape response twice in a
+    #     row (D10).
+    #   - ``"cost_ceiling_during_stage2"`` — mid-run halt before this
+    #     sub-event ran (M3b).
+    # Null while the run is in flight or successfully complete. The M4
+    # review UI uses this column instead of inferring failure from
+    # ``len(judgments) == 0`` (a sub-event with all violators also has
+    # zero kept judgments, but is not failed).
+    failure_reason: Optional[str] = None
 
     @property
     def centroid_gps(self) -> Optional[tuple[float, float]]:
@@ -193,6 +204,55 @@ class PromptLog(SQLModel, table=True):
     system_text: str = Field(nullable=False)
     user_text_preview: str = Field(nullable=False)
     prompt_version: int = Field(nullable=False)
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
+class CallUsage(SQLModel, table=True):
+    """Per-Anthropic-call telemetry. M1 / D15.
+
+    Distinct from ``PromptLog`` (which is the SPEC §13 privacy-disclosure
+    surface — it stores prompt text). ``CallUsage`` stores token counts
+    and derived cents only — no prompt or response text. Telemetry and
+    disclosure are kept separate so the §13 settings panel can't
+    accidentally surface telemetry, and the cost-breakdown UI can't
+    accidentally surface prompt text.
+
+    Written inside the same ``session_scope`` as the matching
+    ``Run.cost_cents`` update so the per-row sum and the aggregate can
+    never disagree.
+    """
+
+    __tablename__ = "call_usage"
+    # (run_id, created_at) supports the ``GET /runs/{id}/usage`` endpoint
+    # which returns per-call rows in temporal order; also useful for
+    # offline calibration queries.
+    __table_args__ = (
+        Index("ix_call_usage_run_id_created_at", "run_id", "created_at"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("runs.id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    stage: str = Field(nullable=False)  # "stage1" | "stage2"
+    sub_event_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("sub_events.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+    )
+    model: str = Field(nullable=False)
+    input_tokens: int = Field(nullable=False)
+    output_tokens: int = Field(nullable=False)
+    cache_read_input_tokens: int = Field(nullable=False)
+    cache_creation_input_tokens: int = Field(nullable=False)
+    cost_cents: int = Field(nullable=False)
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
 

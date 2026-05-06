@@ -120,10 +120,29 @@ def test_estimate_haiku_cheaper_than_sonnet():
 
 
 def test_estimate_calibration_anchor_sonnet_300_assets():
-    """A 300-asset run on Sonnet should land in the single-digit-cent
-    band (5 Stage 2 calls × 2¢ + 4¢ Stage 1 = 14¢ Sonnet baseline,
-    scaled by 1.0 for Sonnet itself). Sanity check that the heuristic
-    isn't wildly off."""
+    """A 300-asset run on Sonnet under the M1 recalibration: 4¢ Stage 1
+    + 1¢/frame × 300 frames Stage 2 = 304¢ ($3.04). Sanity check that
+    the heuristic isn't wildly off after the v0.2 recalibration; if
+    the per-frame baseline shifts (e.g. Anthropic re-prices vision
+    input), this test points at the constants that need updating in
+    ``cost.py``."""
     cents = estimate_cents_for_run(300, "claude-sonnet-4-6")
-    # 4 + 2*ceil(300/60) = 4 + 10 = 14
-    assert cents == 14
+    # 4 + 1*300 = 304
+    assert cents == 304
+
+
+def test_estimate_within_2x_of_actual_for_v0_1_fixture():
+    """**M1 calibration regression test.**
+
+    v0.1 acceptance run logged ~$0.60 actual for ~70 candidates on
+    Sonnet 4.6. The pre-M1 estimator projected ~8¢, off by ~7×. After
+    M1 recalibration the estimate must land within 2× of actual so
+    the user-facing pre-Generate price is meaningful. If this fails,
+    the constants in ``cost.py`` drifted; recalibrate from the
+    ``call_usage`` table (``GET /runs/{id}/usage``) and update."""
+    actual_cents = 60
+    estimate = estimate_cents_for_run(70, "claude-sonnet-4-6")
+    assert actual_cents / 2 <= estimate <= actual_cents * 2, (
+        f"estimate {estimate}c not within 2x of actual {actual_cents}c — "
+        "recalibrate cost.py from CallUsage telemetry"
+    )

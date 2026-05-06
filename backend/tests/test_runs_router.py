@@ -378,6 +378,134 @@ def test_get_run_returns_album_and_drop_counts_when_complete(
     assert counts["missing_timestamp"] == 1
     assert counts["failed_sub_event_count"] == 0
 
+    # M2: every sub-event in this seeded happy-path run has
+    # failure_reason=None (it ran to completion).
+    for se in body["sub_events"]:
+        assert se["failure_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_run_distinguishes_failed_from_all_violators(
+    client: TestClient, test_engine: AsyncEngine
+):
+    """**M2 / D16 regression test.**
+
+    Two sub-events, each producing zero kept judgments — but for very
+    different reasons. The pre-M2 endpoint inferred "failed" from
+    ``len(judgments) == 0``, which is ambiguous: an all-violators
+    sub-event (Stage 2 ranked everything but flagged each as a
+    constraint violation) legitimately has zero rows but is *not*
+    failed. With ``failure_reason`` as an explicit column, the GET
+    endpoint can tell the two apart.
+    """
+    factory = async_sessionmaker(
+        test_engine, expire_on_commit=False, class_=AsyncSession
+    )
+    spec = PeopleSpec(
+        person_ids=["uuid-A"],
+        boolean=PeopleBoolean.OR_ANY,
+        scope=PeopleScope.INCLUSIVE,
+    )
+    t0 = datetime(2026, 5, 4, 9, 0, 0, tzinfo=timezone.utc)
+    # Two clusters far enough apart in time (gap > 90min, SPEC §6.1)
+    # AND each ≥ 3 assets so the partitioner's merge-small pass leaves
+    # them alone.
+    se1_assets = [
+        ("se1_a", t0),
+        ("se1_b", t0 + timedelta(minutes=5)),
+        ("se1_c", t0 + timedelta(minutes=10)),
+    ]
+    se2_assets = [
+        ("se2_a", t0 + timedelta(hours=4)),
+        ("se2_b", t0 + timedelta(hours=4, minutes=5)),
+        ("se2_c", t0 + timedelta(hours=4, minutes=10)),
+    ]
+    cands = [
+        CandidateAsset(
+            asset_id=aid,
+            captured_at=ts.isoformat().replace("+00:00", "Z"),
+            width=4000,
+            height=3000,
+        )
+        for aid, ts in se1_assets + se2_assets
+    ]
+    brief = CuratorBrief(
+        set_type="people_album",
+        subjects=["Person A"],
+        narrative_arc="Two-section run",
+        dominant_style="documentary",
+        explicit_constraints=[],
+        target_album_size=2,
+    )
+    async with factory() as s:
+        run_id = await create_run(s, spec=spec, candidates=cands)
+    async with factory() as s:
+        from sqlalchemy import select as _select
+        await s.execute(
+            update(Run)
+            .where(Run.id == run_id)
+            .values(brief_json=brief.model_dump_json(), status="complete")
+        )
+        sub_events = list(
+            (
+                await s.execute(
+                    _select(SubEvent)
+                    .where(SubEvent.run_id == run_id)
+                    .order_by(SubEvent.ordinal)
+                )
+            ).scalars()
+        )
+        assert len(sub_events) == 2, [
+            (se.id, se.ordinal, se.start_time) for se in sub_events
+        ]
+        all_violators_sub = sub_events[0]
+        failed_sub = sub_events[1]
+
+        # Sub-event #1: all-violators. Stage 2 ran and produced
+        # judgments, but every one is a violation. Zero kept frames,
+        # but no failure — ranking succeeded.
+        for asset_id in ("se1_a", "se1_b", "se1_c"):
+            s.add(
+                Judgment(
+                    run_id=run_id,
+                    sub_event_id=all_violators_sub.id,
+                    asset_id=asset_id,
+                    composition=5,
+                    aesthetic=5,
+                    subject_quality=5,
+                    album_inclusion_score=2,
+                    is_keeper=False,
+                    violates_constraint="off-target subject",
+                    suggested_action="exclude",
+                    reason="violates explicit constraint",
+                )
+            )
+
+        # Sub-event #2: stage2_retry_exhausted. No judgments at all,
+        # ``failure_reason`` set by the pipeline's retry-exhaustion path.
+        await s.execute(
+            update(SubEvent)
+            .where(SubEvent.id == failed_sub.id)
+            .values(failure_reason="stage2_retry_exhausted")
+        )
+        await s.commit()
+
+    response = client.get(f"/api/v1/runs/{run_id}")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    # Only the truly failed sub-event surfaces in the count + ids.
+    assert body["excluded_counts"]["failed_sub_event_count"] == 1
+    assert body["failed_sub_event_ids"] == [failed_sub.id]
+
+    # SubEventOut exposes failure_reason directly so the UI banner can
+    # render reason-specific text without re-querying.
+    by_id = {se["id"]: se for se in body["sub_events"]}
+    assert by_id[all_violators_sub.id]["failure_reason"] is None
+    assert (
+        by_id[failed_sub.id]["failure_reason"] == "stage2_retry_exhausted"
+    )
+
 
 # ---- M4: PATCH /runs/{id}/judgments/{asset_id} ----
 
@@ -667,3 +795,119 @@ def test_commit_404_on_missing_run(
         json={"album_name": "Ghost"},
     )
     assert response.status_code == 404
+
+
+# ---- GET /runs/{id}/usage  (M1) ----
+
+
+def test_get_run_usage_404_on_missing(client: TestClient):
+    response = client.get("/api/v1/runs/9999/usage")
+    assert response.status_code == 404
+    assert "9999" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_get_run_usage_returns_temporal_order(
+    client: TestClient, test_engine: AsyncEngine
+):
+    """Three ``record_call`` invocations seeded directly should come
+    back from the endpoint in the order they were written, with token
+    fields and cost faithfully round-tripped."""
+    from app.curator.types import Usage
+    from app.services.cost_tracker import record_call
+
+    factory = async_sessionmaker(
+        test_engine, expire_on_commit=False, class_=AsyncSession
+    )
+    spec = PeopleSpec(
+        person_ids=["uuid-A"],
+        boolean=PeopleBoolean.OR_ANY,
+        scope=PeopleScope.INCLUSIVE,
+    )
+    t0 = datetime(2026, 5, 4, 9, 0, 0, tzinfo=timezone.utc)
+    candidates = [
+        CandidateAsset(
+            asset_id=f"asset{i}",
+            captured_at=(t0 + timedelta(minutes=i * 5))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            width=4000,
+            height=3000,
+        )
+        for i in range(4)
+    ]
+    async with factory() as s:
+        run_id = await create_run(s, spec=spec, candidates=candidates)
+        await record_call(
+            s,
+            run_id,
+            "claude-sonnet-4-6",
+            Usage(input_tokens=8_000, output_tokens=400),
+            stage="stage1",
+        )
+        await record_call(
+            s,
+            run_id,
+            "claude-sonnet-4-6",
+            Usage(
+                input_tokens=60_000,
+                output_tokens=2_000,
+                cache_creation_input_tokens=2_000,
+            ),
+            stage="stage2",
+        )
+        await record_call(
+            s,
+            run_id,
+            "claude-sonnet-4-6",
+            Usage(
+                input_tokens=60_000,
+                output_tokens=2_000,
+                cache_read_input_tokens=2_000,
+            ),
+            stage="stage2",
+        )
+        await s.commit()
+
+    response = client.get(f"/api/v1/runs/{run_id}/usage")
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == 3
+    assert [r["stage"] for r in rows] == ["stage1", "stage2", "stage2"]
+    assert rows[0]["input_tokens"] == 8_000
+    assert rows[1]["cache_creation_input_tokens"] == 2_000
+    assert rows[2]["cache_read_input_tokens"] == 2_000
+    # Sum of per-row cents equals Run.cost_cents — the M1 invariant.
+    body = client.get(f"/api/v1/runs/{run_id}").json()
+    assert sum(r["cost_cents"] for r in rows) == body["cost_cents"]
+
+
+@pytest.mark.asyncio
+async def test_get_run_usage_empty_for_run_with_no_calls(
+    client: TestClient, test_engine: AsyncEngine
+):
+    """A pending run with no Anthropic calls yet returns an empty list,
+    not a 404 — the run exists, telemetry just hasn't accumulated."""
+    factory = async_sessionmaker(
+        test_engine, expire_on_commit=False, class_=AsyncSession
+    )
+    spec = PeopleSpec(
+        person_ids=["uuid-A"],
+        boolean=PeopleBoolean.OR_ANY,
+        scope=PeopleScope.INCLUSIVE,
+    )
+    t0 = datetime(2026, 5, 4, 9, 0, 0, tzinfo=timezone.utc)
+    candidates = [
+        CandidateAsset(
+            asset_id="x",
+            captured_at=t0.isoformat().replace("+00:00", "Z"),
+            width=4000,
+            height=3000,
+        )
+    ]
+    async with factory() as s:
+        run_id = await create_run(s, spec=spec, candidates=candidates)
+
+    response = client.get(f"/api/v1/runs/{run_id}/usage")
+    assert response.status_code == 200
+    assert response.json() == []

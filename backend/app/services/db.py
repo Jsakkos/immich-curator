@@ -2,7 +2,11 @@
 
 SQLite is reached via ``aiosqlite`` and SQLAlchemy 2.0's async engine.
 SQLModel models in ``app.models.runs`` are the schema source of truth
-(D1); ``init_db()`` materializes them via ``metadata.create_all``.
+(D1 / D14); ``init_db()`` runs Alembic to ``head`` so a fresh install
+materializes the schema and an upgraded install picks up any pending
+migrations. The Alembic environment lives at
+``backend/alembic/env.py``; see ``docs/DEV.md`` for the autogenerate
+workflow.
 
 Two SQLite-specific knobs are set on every connection:
 
@@ -22,6 +26,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import (
@@ -33,7 +39,10 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 
 # Importing the models module registers all tables on SQLModel.metadata.
-# Without this, ``metadata.create_all`` would do nothing.
+# Alembic's env.py also imports this, but the registration is needed at
+# runtime so other code paths (tests, ``override_engine`` callers) can
+# rely on ``SQLModel.metadata`` being populated without having gone
+# through Alembic first.
 from app.models import runs as _runs  # noqa: F401  (registration side-effect)
 
 
@@ -98,11 +107,40 @@ def _enable_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
         pass
 
 
+_BACKEND_DIR: Path = Path(__file__).resolve().parent.parent.parent
+_ALEMBIC_INI: Path = _BACKEND_DIR / "alembic.ini"
+_ALEMBIC_DIR: Path = _BACKEND_DIR / "alembic"
+
+
+def _alembic_config() -> Config:
+    """Build an Alembic Config pointed at this app's migration scripts.
+
+    Resolved by absolute path so the import works regardless of the
+    process cwd (uvicorn, pytest, ad-hoc scripts).
+    """
+    cfg = Config(str(_ALEMBIC_INI))
+    cfg.set_main_option("script_location", str(_ALEMBIC_DIR))
+    return cfg
+
+
+def _run_alembic_upgrade(sync_connection) -> None:
+    """Run ``alembic upgrade head`` against an already-open sync connection.
+
+    Threading the existing connection through ``cfg.attributes["connection"]``
+    is what allows ``:memory:`` SQLite databases to survive — if Alembic
+    opened its own connection, it would land on a different in-memory DB
+    than the engine the app is using.
+    """
+    cfg = _alembic_config()
+    cfg.attributes["connection"] = sync_connection
+    command.upgrade(cfg, "head")
+
+
 async def init_db(engine: Optional[AsyncEngine] = None) -> None:
-    """Materialize the schema. Idempotent — safe on every startup.
+    """Run Alembic migrations to ``head``. Idempotent — safe on every startup.
 
     For file-backed SQLite, ensures the parent directory exists. The
-    in-memory engine has no path so this is a no-op there.
+    in-memory engine has no path so the mkdir step is a no-op there.
     """
     target = engine or _engine
     db_path = target.url.database
@@ -120,7 +158,9 @@ async def init_db(engine: Optional[AsyncEngine] = None) -> None:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         except Exception:
             pass
-        await conn.run_sync(SQLModel.metadata.create_all)
+        # ``run_sync`` adapts the async connection into the sync
+        # Connection that Alembic's command.upgrade expects.
+        await conn.run_sync(_run_alembic_upgrade)
 
 
 @asynccontextmanager

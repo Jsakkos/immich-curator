@@ -65,10 +65,6 @@
 		})()
 	);
 
-	const failedSubEventIds = $derived<Set<number>>(
-		new Set(run?.failed_sub_event_ids ?? [])
-	);
-
 	async function load() {
 		loadError = null;
 		try {
@@ -242,7 +238,6 @@
 					subEvent={se}
 					albumEntries={albumBySubEvent.get(se.id) ?? []}
 					{judgmentsByAsset}
-					isFailed={failedSubEventIds.has(se.id)}
 					onOverride={handleOverride}
 				/>
 			{/each}

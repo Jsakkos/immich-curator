@@ -1,5 +1,6 @@
 <script lang="ts">
-	import type { RunDetail } from '$lib/api/types';
+	import type { CallUsageOut, RunDetail } from '$lib/api/types';
+	import { getRunUsage } from '$lib/api/runs';
 
 	// SPEC §10.1: editable title (defaults to brief.narrative_arc), a
 	// subtitle with "n photos across m sections. Cost: $X." plus
@@ -30,6 +31,36 @@
 	function dollars(cents: number): string {
 		if (cents < 100) return `${cents}¢`;
 		return `$${(cents / 100).toFixed(2)}`;
+	}
+
+	// M1 cost breakdown: lazy-load CallUsage rows when the user opens
+	// the <details>. Loaded once per page-mount; if the user re-runs the
+	// pipeline (which doesn't happen mid-page in v0.2), they'd need to
+	// reload.
+	let usage = $state<CallUsageOut[] | null>(null);
+	let usageLoading = $state(false);
+	let usageError = $state<string | null>(null);
+
+	async function loadUsage() {
+		if (usage !== null || usageLoading) return;
+		usageLoading = true;
+		usageError = null;
+		try {
+			usage = await getRunUsage(run.id);
+		} catch (err) {
+			usageError = err instanceof Error ? err.message : String(err);
+		} finally {
+			usageLoading = false;
+		}
+	}
+
+	function totalTokens(u: CallUsageOut): number {
+		return (
+			u.input_tokens +
+			u.output_tokens +
+			u.cache_read_input_tokens +
+			u.cache_creation_input_tokens
+		);
 	}
 
 	const sectionsWithAlbum = $derived(
@@ -83,14 +114,63 @@
 		</div>
 	</div>
 
-	<p class="subtitle">
+	<div class="subtitle">
 		<strong>{albumSize}</strong>
 		photo{albumSize === 1 ? '' : 's'}
 		<span class="dot">·</span>
 		<strong>{sectionsWithAlbum}</strong>
 		section{sectionsWithAlbum === 1 ? '' : 's'}
 		<span class="dot">·</span>
-		<span title="Anthropic API spend so far">Cost {dollars(run.cost_cents)}</span>
+		<details class="cost-disclosure" ontoggle={loadUsage}>
+			<summary title="Click for per-call breakdown">
+				Cost {dollars(run.cost_cents)}
+			</summary>
+			<div class="cost-breakdown">
+				{#if usageLoading}
+					<p class="muted">Loading…</p>
+				{:else if usageError}
+					<p class="error" role="alert">Failed to load usage: {usageError}</p>
+				{:else if usage && usage.length === 0}
+					<p class="muted">No Anthropic calls recorded yet.</p>
+				{:else if usage}
+					<table>
+						<thead>
+							<tr>
+								<th>Stage</th>
+								<th>Sub-event</th>
+								<th class="num">Input</th>
+								<th class="num">Output</th>
+								<th class="num">Cache R/W</th>
+								<th class="num">Cost</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each usage as u (u.created_at + ':' + u.stage + ':' + u.sub_event_id)}
+								<tr>
+									<td>{u.stage}</td>
+									<td>{u.sub_event_id ?? '—'}</td>
+									<td class="num">{u.input_tokens.toLocaleString()}</td>
+									<td class="num">{u.output_tokens.toLocaleString()}</td>
+									<td class="num">
+										{u.cache_read_input_tokens.toLocaleString()}
+										/
+										{u.cache_creation_input_tokens.toLocaleString()}
+									</td>
+									<td class="num">{dollars(u.cost_cents)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					<p class="muted">
+						{usage.length} call{usage.length === 1 ? '' : 's'} ·
+						{usage
+							.reduce((acc, u) => acc + totalTokens(u), 0)
+							.toLocaleString()}
+						tokens total
+					</p>
+				{/if}
+			</div>
+		</details>
 		{#if peopleSpec}
 			<span class="dot">·</span>
 			<span>
@@ -105,7 +185,7 @@
 				<span>Scope: {peopleSpec.scope}</span>
 			{/if}
 		{/if}
-	</p>
+	</div>
 
 	{#if run.brief?.narrative_arc}
 		<p class="narrative">{run.brief.narrative_arc}</p>
@@ -225,5 +305,55 @@
 		background: var(--bg, #fff);
 		padding: 0.1rem 0.3rem;
 		border-radius: 3px;
+	}
+
+	.cost-disclosure {
+		display: inline;
+	}
+	.cost-disclosure > summary {
+		display: inline;
+		cursor: pointer;
+		list-style: none;
+	}
+	.cost-disclosure > summary::-webkit-details-marker {
+		display: none;
+	}
+	.cost-disclosure > summary::after {
+		content: ' ▾';
+		font-size: 0.7rem;
+		opacity: 0.6;
+	}
+	.cost-disclosure[open] > summary::after {
+		content: ' ▴';
+	}
+	.cost-breakdown {
+		margin-top: 0.5rem;
+		padding: 0.6rem 0.75rem;
+		background: var(--bg-soft, #f6f6f3);
+		border-radius: 6px;
+		font-size: 0.8rem;
+	}
+	.cost-breakdown table {
+		width: 100%;
+		border-collapse: collapse;
+	}
+	.cost-breakdown th,
+	.cost-breakdown td {
+		padding: 0.25rem 0.5rem;
+		text-align: left;
+		border-bottom: 1px solid var(--border, #d4d4d0);
+	}
+	.cost-breakdown th {
+		font-weight: 500;
+		color: var(--text-muted, #555);
+	}
+	.cost-breakdown .num {
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+	.cost-breakdown .muted {
+		margin: 0.5rem 0 0;
+		color: var(--text-muted, #555);
+		font-size: 0.8rem;
 	}
 </style>

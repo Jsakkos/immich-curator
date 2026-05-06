@@ -465,8 +465,9 @@ async def test_pipeline_halts_after_stage1_when_projected_exceeds_ceiling(
         run_id = await create_run(
             s, spec=_spec(), candidates=_seed_candidates()
         )
-    # 2 sub-events × 2¢/call (Sonnet) = 4¢ projected. Ceiling=1c
-    # forces a halt before the first Stage 2 call.
+    # 2 sub-events × stage2_estimate_cents (post-M1 recalibration: 30¢
+    # on Sonnet) = 60¢ projected. Ceiling=1¢ forces a halt before the
+    # first Stage 2 call.
     await _set_run_ceiling(factory, run_id, cost_ceiling_cents=1)
 
     monkeypatch.setattr(pipeline_mod, "open_client", _fake_open_client)
@@ -527,29 +528,27 @@ async def test_pipeline_halts_mid_stage2_after_first_subevent(
         run_id = await create_run(
             s, spec=_spec(), candidates=_seed_candidates()
         )
-    # Sonnet Stage 1 cost ≈ 0¢ (rounding); each Stage 2 call ≈ 1¢
-    # given the fake's Usage. Ceiling=2:
-    #   post-Stage-1 check: current=0, projected=2*2=4 → 4>2 → fail.
-    # That's the same path as the previous test. Need ceiling≥4 to
-    # pass post-Stage-1 but trip mid-Stage-2.
-    #   Ceiling=4: post-Stage-1 check passes (0+4 == 4, not >).
-    #   Before Stage 2 #1: current=0, projected=2*2=4 → passes.
-    #   Stage 2 #1 runs, cost rises to ~1c.
-    #   Before Stage 2 #2: current=1, projected=1*2=2 → 1+2=3 ≤ 4: passes.
-    # That's not tight enough. With Stage 2 cost actually ≈1¢, we need
-    # tighter projection. Set ceiling=4 and bump per-call cost via the
-    # fake's Usage so post-#1 cost is ≥3.
-    await _set_run_ceiling(factory, run_id, cost_ceiling_cents=4)
+    # M1 recalibration (PLAN_v0.2.md): ``stage2_estimate_cents`` for
+    # Sonnet is now 30¢ (worst-case 30-frame call at ~1¢/frame), not the
+    # v0.1 2¢. Tune the budget scenario to the new heuristic:
+    #   Ceiling = 60.
+    #   Post-Stage-1: current=0, projected=2*30=60. 0+60 ≤ 60 → passes.
+    #   Pre-#1:        current=0, projected=2*30=60.            → passes.
+    #   Stage 2 #1 fires and costs ~33¢ (fake Usage below).
+    #   Pre-#2:        current=33, projected=1*30=30. 33+30=63 > 60 → fails.
+    # The expensive-Stage-2 fixture has to overshoot the heuristic by
+    # enough that current_after_1 + 30 > 60 — i.e. >30¢ per call.
+    await _set_run_ceiling(factory, run_id, cost_ceiling_cents=60)
 
     class _ExpensiveStage2Anthropic(_FakeAnthropic):
         def _build_stage2_response(self, thumb_paths) -> JudgmentBatch:
             base = super()._build_stage2_response(thumb_paths)
-            # Bump usage so each call costs ~3¢ on Sonnet:
-            # 1M tokens at 3 USD/Mtok = 3 USD; 10k tokens = 3¢.
+            # 110k input tokens × $3/Mtok = $0.33 = 33¢ on Sonnet.
+            # Above the 30¢ heuristic so the per-call check trips.
             return JudgmentBatch(
                 judgments=base.judgments,
                 usage=Usage(
-                    input_tokens=10_000,
+                    input_tokens=110_000,
                     output_tokens=0,
                 ),
                 model=base.model,
@@ -597,6 +596,32 @@ async def test_pipeline_halts_mid_stage2_after_first_subevent(
             f"expected exactly one sub-event with judgments; got "
             f"{sub_event_ids_with_judgments}"
         )
+
+        # M2 / D16: the un-processed sub-event is marked with the
+        # cost-ceiling failure reason; the one that did run is not.
+        sub_events = (
+            (
+                await s.execute(
+                    select(SubEvent)
+                    .where(SubEvent.run_id == run_id)
+                    .order_by(SubEvent.ordinal)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(sub_events) == 2
+        ran_id = next(iter(sub_event_ids_with_judgments))
+        for se in sub_events:
+            if se.id == ran_id:
+                assert se.failure_reason is None
+            else:
+                assert (
+                    se.failure_reason == "cost_ceiling_during_stage2"
+                ), (
+                    f"sub_event {se.id} expected "
+                    f"cost_ceiling_during_stage2, got {se.failure_reason!r}"
+                )
 
     # Exactly one Stage 2 call fired (the second was halted by the check).
     client = _FakeAnthropic.instances[0]
@@ -759,6 +784,25 @@ async def test_stage2_shape_mismatch_twice_skips_subevent(
             .all()
         )
         assert len(judgments) == 0
+
+        # M2 / D16: each failed sub-event is now explicitly marked,
+        # distinct from "all-violators / no keepers" which also has zero
+        # judgments but no failure_reason.
+        sub_events = (
+            (
+                await s.execute(
+                    select(SubEvent).where(SubEvent.run_id == run_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(sub_events) == 2
+        for se in sub_events:
+            assert se.failure_reason == "stage2_retry_exhausted", (
+                f"sub_event {se.id} expected stage2_retry_exhausted, "
+                f"got {se.failure_reason!r}"
+            )
 
     # Each failed sub-event tried twice (initial + retry) → 4 calls total.
     client = _FakeAnthropic.instances[0]

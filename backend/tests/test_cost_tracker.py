@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.curator.types import Usage
-from app.models.runs import Run
+from app.models.runs import CallUsage, Run
 from app.services.cost_tracker import (
     CostCeilingExceeded,
     check_ceiling,
@@ -40,11 +40,15 @@ async def test_record_call_accumulates_cents(session: AsyncSession):
     # 1k input + 1k output Sonnet = 0.003 + 0.015 = 0.018 USD = ~2 cents
     # but the rounding-to-cents formula may give 1 or 2.
     usage_a = Usage(input_tokens=1000, output_tokens=1000)
-    cents_a = await record_call(session, run_id, "claude-sonnet-4-6", usage_a)
+    cents_a = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage_a, stage="stage1"
+    )
     assert cents_a >= 1
 
     usage_b = Usage(input_tokens=2000, output_tokens=500)
-    cents_b = await record_call(session, run_id, "claude-sonnet-4-6", usage_b)
+    cents_b = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage_b, stage="stage2"
+    )
     assert cents_b >= 1
 
     # Reload the row and check the persisted total.
@@ -57,7 +61,9 @@ async def test_record_call_accumulates_cents(session: AsyncSession):
 async def test_record_call_zero_usage_is_noop(session: AsyncSession):
     run_id = await _seed_run(session)
     usage = Usage()  # all zero
-    cents = await record_call(session, run_id, "claude-sonnet-4-6", usage)
+    cents = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage, stage="stage1"
+    )
     assert cents == 0
     await session.commit()
     run = (await session.execute(select(Run).where(Run.id == run_id))).scalar_one()
@@ -72,10 +78,114 @@ async def test_record_call_unknown_model_falls_through_to_sonnet(
     unrecognized model still produces a cents number, doesn't blow up."""
     run_id = await _seed_run(session, model="some-unreleased-model")
     usage = Usage(input_tokens=1000, output_tokens=1000)
-    cents = await record_call(session, run_id, "some-unreleased-model", usage)
+    cents = await record_call(
+        session, run_id, "some-unreleased-model", usage, stage="stage1"
+    )
     # We don't assert exact cents — just that the call computed a
     # non-negative result rather than raising on the unknown model.
     assert cents >= 0
+
+
+# ---- CallUsage persistence (M1 / D15) ----
+
+
+@pytest.mark.asyncio
+async def test_record_call_persists_call_usage(session: AsyncSession):
+    """Each ``record_call`` writes a ``CallUsage`` row with the same
+    ``cost_cents`` it added to ``Run.cost_cents``. Sum of per-row
+    ``cost_cents`` must equal ``Run.cost_cents`` exactly — the M1
+    invariant that powers the calibration feedback loop."""
+    run_id = await _seed_run(session)
+    usage_a = Usage(input_tokens=1000, output_tokens=1000)
+    cents_a = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage_a, stage="stage1"
+    )
+    usage_b = Usage(
+        input_tokens=2000,
+        output_tokens=500,
+        cache_read_input_tokens=800,
+    )
+    cents_b = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage_b, stage="stage2"
+    )
+    await session.commit()
+
+    rows = list(
+        (
+            await session.execute(
+                select(CallUsage)
+                .where(CallUsage.run_id == run_id)
+                .order_by(CallUsage.created_at, CallUsage.id)
+            )
+        ).scalars()
+    )
+    assert len(rows) == 2
+    assert rows[0].stage == "stage1"
+    assert rows[0].sub_event_id is None
+    assert rows[0].input_tokens == 1000
+    assert rows[0].output_tokens == 1000
+    assert rows[0].cost_cents == cents_a
+    assert rows[1].stage == "stage2"
+    assert rows[1].input_tokens == 2000
+    assert rows[1].cache_read_input_tokens == 800
+    assert rows[1].cost_cents == cents_b
+
+    # Aggregate equals sum of rows.
+    run = (await session.execute(select(Run).where(Run.id == run_id))).scalar_one()
+    assert run.cost_cents == cents_a + cents_b
+    assert run.cost_cents == sum(r.cost_cents for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_record_call_writes_row_when_tokens_present_even_if_zero_cents(
+    session: AsyncSession,
+):
+    """Calibration cares about token counts as much as cents. A call
+    with non-zero tokens but cents that round to 0 still produces a
+    telemetry row — otherwise tiny calls disappear from the calibration
+    dataset and the heuristic stays uncalibrated for short prompts."""
+    run_id = await _seed_run(session)
+    # 1 token at 3 USD/Mtok = 3 micro_USD = 0.0003¢ → rounds to 0¢.
+    usage = Usage(input_tokens=1)
+    cents = await record_call(
+        session, run_id, "claude-sonnet-4-6", usage, stage="stage1"
+    )
+    assert cents == 0
+    await session.commit()
+
+    rows = list(
+        (
+            await session.execute(
+                select(CallUsage).where(CallUsage.run_id == run_id)
+            )
+        ).scalars()
+    )
+    assert len(rows) == 1
+    assert rows[0].input_tokens == 1
+    assert rows[0].cost_cents == 0
+
+
+@pytest.mark.asyncio
+async def test_record_call_fully_zero_usage_writes_no_row(
+    session: AsyncSession,
+):
+    """A fully-empty Usage (no tokens at all) is the test-fixture shape;
+    it should remain a no-op so test seeds don't pollute telemetry."""
+    run_id = await _seed_run(session)
+    usage = Usage()
+    await record_call(
+        session, run_id, "claude-sonnet-4-6", usage, stage="stage1"
+    )
+    await session.commit()
+
+    rows = list(
+        (
+            await session.execute(
+                select(CallUsage).where(CallUsage.run_id == run_id)
+            )
+        ).scalars()
+    )
+    assert rows == []
 
 
 # ---- check_ceiling (M3b) ----

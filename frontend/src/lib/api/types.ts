@@ -57,6 +57,11 @@ export interface SubEventOut {
 	title: string | null;
 	summary: string | null;
 	asset_count: number;
+	// M2 / D16: explicit failure surface. Null while the sub-event is
+	// in flight or completed without issue. Populated values currently:
+	//   - "stage2_retry_exhausted"
+	//   - "cost_ceiling_during_stage2"
+	failure_reason: string | null;
 }
 
 // Mirrors backend/app/curator/types.py CuratorBrief.
@@ -136,6 +141,21 @@ export interface CommitResponse {
 	immich_album_id: string;
 	asset_ids: string[];
 	created: boolean;
+}
+
+// Mirrors backend/app/routers/runs.py CallUsageOut. Per-Anthropic-call
+// telemetry powering the M1 cost-breakdown disclosure. Sum of cost_cents
+// across rows equals RunDetail.cost_cents.
+export interface CallUsageOut {
+	stage: string;
+	sub_event_id: number | null;
+	model: string;
+	input_tokens: number;
+	output_tokens: number;
+	cache_read_input_tokens: number;
+	cache_creation_input_tokens: number;
+	cost_cents: number;
+	created_at: string; // ISO8601
 }
 
 // Progress event payloads from GET /runs/{id}/stream (SSE).

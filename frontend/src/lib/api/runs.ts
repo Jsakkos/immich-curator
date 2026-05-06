@@ -1,4 +1,5 @@
 import type {
+	CallUsageOut,
 	CommitResponse,
 	JudgmentOut,
 	ProgressEvent,
@@ -29,6 +30,10 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export async function getRun(id: number): Promise<RunDetail> {
 	return jsonFetch(`${BASE}/runs/${id}`);
+}
+
+export async function getRunUsage(id: number): Promise<CallUsageOut[]> {
+	return jsonFetch(`${BASE}/runs/${id}/usage`);
 }
 
 export async function patchJudgment(

@@ -50,3 +50,46 @@ Key auth is configured for `jsakkos@192.168.1.122` (no password prompt). Host is
 ## Running on the server
 
 Docker work, live Anthropic + Immich smoke tests, and the M5 end-to-end run all happen on the server. M5 will add `Dockerfile` + `docker-compose.yml` following `~/froods/`'s existing conventions (Traefik labels, env-encryption pattern via `encrypt_envs.sh` / `decrypt_envs.sh`). Read `~/froods/CLAUDE.md` before writing M5 infra code.
+
+## Schema changes (Alembic)
+
+Schema is managed by Alembic from v0.2 onward (D14). The SQLModel
+classes in `backend/app/models/runs.py` are the source of truth;
+Alembic migrations land alongside model changes in the same commit.
+
+**Rule:** any PR that modifies `backend/app/models/runs.py` must
+include a migration in `backend/alembic/versions/`. The
+`tests/test_alembic.py::test_baseline_matches_current_schema` test
+fails otherwise.
+
+**Generating a migration:**
+
+```bash
+cd C:/Github/immich-curator/backend
+# Point Alembic at a scratch DB so it can introspect the *current*
+# schema vs. the new SQLModel state. The TEMP path is fine — the file
+# is just a comparison target, not the real DB.
+CURATOR_DB_PATH="$TEMP/curator-autogen.db" \
+  python -m alembic revision --autogenerate -m "add_call_usage_table"
+```
+
+Review the generated file in `backend/alembic/versions/<rev>_<slug>.py`
+by hand — autogenerate is good but not perfect (see e.g. the SQLModel
+`AutoString` import that `backend/alembic/script.py.mako` injects
+manually because autogenerate doesn't know to add it).
+
+**Applying migrations:**
+
+The runtime app calls `alembic upgrade head` automatically on startup
+(`backend/app/services/db.py::init_db`). To apply manually against a
+specific DB:
+
+```bash
+cd C:/Github/immich-curator/backend
+CURATOR_DB_PATH=/path/to/curator.db python -m alembic upgrade head
+# or
+python -m alembic upgrade head -x url=sqlite:///path/to/curator.db
+```
+
+**Downgrade:** `python -m alembic downgrade -1` (one step) or
+`python -m alembic downgrade base` (everything).

@@ -16,15 +16,34 @@
 		subEvent,
 		albumEntries,
 		judgmentsByAsset,
-		isFailed = false,
 		onOverride
 	}: {
 		subEvent: SubEventOut;
 		albumEntries: AlbumEntryOut[];
 		judgmentsByAsset: Map<string, JudgmentOut>;
-		isFailed?: boolean;
 		onOverride: (assetId: string, override: UserOverride) => void;
 	} = $props();
+
+	// M2 / D16: ``failure_reason`` is set by the backend pipeline when a
+	// sub-event explicitly couldn't be ranked (vs. being ranked but
+	// having no kept frames). Reason-specific banner text helps the
+	// user decide whether to retry or just review manually.
+	const failureBanner = $derived<string | null>(
+		(() => {
+			switch (subEvent.failure_reason) {
+				case 'stage2_retry_exhausted':
+					return 'Section ranking unavailable — Stage 2 returned a malformed response twice. Review the captured frames manually below.';
+				case 'cost_ceiling_during_stage2':
+					return 'Section skipped — the run hit its per-run cost ceiling before this sub-event was processed. Raise the ceiling and re-run, or review manually below.';
+				case null:
+				case undefined:
+					return null;
+				default:
+					return `Section ranking unavailable (${subEvent.failure_reason}). Review manually below.`;
+			}
+		})()
+	);
+	const isFailed = $derived(failureBanner !== null);
 
 	function fmtRange(start: string, end: string): string {
 		const s = new Date(start);
@@ -73,11 +92,8 @@
 		{/if}
 	</header>
 
-	{#if isFailed}
-		<p class="failed-note" role="alert">
-			Section ranking unavailable — Stage 2 returned a malformed response twice.
-			Review manually below.
-		</p>
+	{#if failureBanner}
+		<p class="failed-note" role="alert">{failureBanner}</p>
 	{/if}
 
 	{#if albumEntries.length === 0 && !isFailed}
